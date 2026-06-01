@@ -1,5 +1,4 @@
 import pandas as pd
-import numpy as np
 import datetime as dt
 
 
@@ -7,63 +6,66 @@ class IndexModel:
     def __init__(self) -> None:
         df = pd.read_csv("data_sources/stock_prices.csv")
         df["Date"] = pd.to_datetime(df["Date"], dayfirst=True)
-        df = df.sort_values("Date").set_index("Date")
+        df = df.set_index("Date")
+
+        # Only calculate on Business days in Calendar
+        full_calendar = pd.date_range(start=df.index.min(), end=df.index.max(), freq="B")
+        df = df.reindex(full_calendar).ffill()
         self.prices = df
         self.index_series = None
 
-    def calc_index_level(self, start_date: dt.date, end_date: dt.date):
-        prices = self.prices.copy()
+    def calc_index_level(self, start_date: dt.date, end_date: dt.date) -> None:
+        df = self.prices.copy()
         start_date = pd.to_datetime(start_date)
         end_date = pd.to_datetime(end_date)
 
-        # find daily return
-        rets = prices.pct_change().fillna(0.0)
-        dates = prices.index
-        stocks = prices.columns
-        n = len(stocks)
-
-        weights = np.ones(n) / n
+        dates = df.index
         index_level = 100.0
         values = []
-        out_dates = []
-        seen_month = set()
+        stocks = df.columns
+
+        weights = {s: 1 / len(stocks) for s in stocks}
+        prev_weights = weights.copy()
+        pending_weights = None
 
         for i in range(1, len(dates)):
             date = dates[i]
+            prev_date = dates[i - 1]
+
             if date > end_date:
                 break
-
-            # apply return
+            
+            # Compute return using previous day's weights
             if date >= start_date:
-                r = rets.iloc[i].values
-                index_level *= (1 + np.dot(weights, r))
-                values.append(index_level)
-                out_dates.append(date)
+                if len(values) == 0:
+                    values.append(index_level)
+                else:
+                    daily_ret = 0.0
+                    for s, w in prev_weights.items():
+                        daily_ret += w * (df.loc[date, s] / df.loc[prev_date, s] - 1)
+                    index_level *= (1 + daily_ret)
+                    values.append(index_level)
 
-            # rebalance ONLY on first trading day of each month
-            month_key = (date.year, date.month)
+            # Find First Business Day of month
+            prev_month = prev_date.month
+            curr_month = date.month
 
-            if month_key not in seen_month:
-                seen_month.add(month_key)
+            if curr_month != prev_month:
+                # Last business day of previous month
+                prev_month_dates = dates[dates < date]
+                prev_month_end = prev_month_dates.max()
+                snapshot = df.loc[prev_month_end]
+                top3 = snapshot.sort_values(ascending=False).head(3).index.tolist()
+                pending_weights = {top3[0]: 0.5, top3[1]: 0.25, top3[2]: 0.25}
+           
+            # Apply after close of 1st business day of the month
+            if pending_weights is not None:
+                weights = pending_weights
+                pending_weights = None
+            prev_weights = weights.copy()
 
-                # use from last trading day of previous month
-                prev_month_data = prices[prices.index < date]
-                snapshot = prev_month_data.iloc[-1]
-                top3 = snapshot.nlargest(3).index
-
-                w = np.zeros(n)
-                col_index = {c: idx for idx, c in enumerate(stocks)}
-
-                w[col_index[top3[0]]] = 0.5
-                w[col_index[top3[1]]] = 0.25
-                w[col_index[top3[2]]] = 0.25
-
-                # Apply starting from second business day of the month
-                if i + 1 < len(dates):
-                    weights = w
-
-        self.index_series = pd.Series(values, index=out_dates)
-        return self.index_series
+        result_dates = dates[(dates >= start_date) & (dates <= end_date)][:len(values)]
+        self.index_series = pd.Series(values, index=result_dates)
 
     def export_values(self, file_name: str) -> None:
         out = self.index_series.reset_index()
